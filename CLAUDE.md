@@ -16,9 +16,23 @@ go vet ./...
 gofmt -l .
 ```
 
+## Learning Go
+
+- I know Python and Solidity well and I'm very new to Go.
+- Explain every Go feature when it appears, compared with Python or Solidity, and point to the matching row (G1–G24) in
+  section 3 of GUIDE.md.
+- When I ask for a hint, give one hint at a time.
+
+## Rules
+
+- Amounts are token units in `*big.Int`, converted from cents only in `recon.CentsToUnits`.
+- Never use floats.
+- Tests never need a network.
+- After changes, run `go test -count=1 ./...`, `go vet ./...` and `gofmt -l .`
+
 ## Plan
 
-- `GUIDE.md` holds the step-by-step plan once it's added.
+- GUIDE.md: stablecoin reserve service
 
 ## Environment
 
