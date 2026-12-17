@@ -2,9 +2,16 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
+	"log"
 	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -137,5 +144,125 @@ func TestCheckWrapsErrors(t *testing.T) {
 				t.Errorf("alerter was called %d times, want 0", len(alerter.got))
 			}
 		})
+	}
+}
+
+// unbackedService is day 4: 1,300 tokens and only $800 in the bank.
+func unbackedService(alerter Alerter) *Service {
+	return testService(
+		fakeSupply{supply: supplyOf(1500, 200, 1300)},
+		fakeReserves{statement: bank.Statement{BalanceCents: 80_000, AsOf: noon.Add(-time.Hour)}},
+		alerter,
+	)
+}
+
+// getStatus calls the handler directly, with no real server or network.
+func getStatus(t *testing.T, s *Service) (int, statusResponse) {
+	t.Helper() // failures are reported at the caller's line
+	rec := httptest.NewRecorder()
+	s.handleStatus(rec, httptest.NewRequest(http.MethodGet, "/status", nil))
+
+	var body statusResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("bad JSON %q: %v", rec.Body, err)
+	}
+	return rec.Code, body
+}
+
+func wantUnknown(t *testing.T, s *Service) {
+	t.Helper()
+	code, body := getStatus(t, s)
+	want := statusResponse{Status: "UNKNOWN"}
+	if code != http.StatusServiceUnavailable || body != want {
+		t.Errorf("got %d %+v, want 503 %+v", code, body, want)
+	}
+}
+
+func TestStatusBeforeFirstCheck(t *testing.T) {
+	wantUnknown(t, unbackedService(&fakeAlerter{}))
+}
+
+func TestStatusAfterGoodCheck(t *testing.T) {
+	s := unbackedService(&fakeAlerter{})
+	if _, err := s.Check(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	code, body := getStatus(t, s)
+	want := statusResponse{
+		Status:      "UNDER",
+		Block:       6,
+		SupplyUSD:   "1300.000000",
+		ReservesUSD: "800.000000",
+		DriftUSD:    "-500.000000",
+		CheckedAt:   "2026-12-15T12:00:00Z",
+	}
+	// 200 even though the coin is in trouble: the service does know.
+	if code != http.StatusOK || body != want {
+		t.Errorf("got %d %+v, want 200 %+v", code, body, want)
+	}
+}
+
+func TestStatusAfterFailedCheck(t *testing.T) {
+	s := unbackedService(&fakeAlerter{})
+	if _, err := s.Check(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	s.supply = fakeSupply{err: chain.ErrNoContract} // the node "breaks"
+	if _, err := s.Check(context.Background()); err == nil {
+		t.Fatal("Check succeeded, want an error")
+	}
+	wantUnknown(t, s) // the old UNDER report must not be served
+}
+
+// With go test -race, this fails if a shared field is touched without the lock.
+func TestCheckAndStatusConcurrently(t *testing.T) {
+	s := unbackedService(&fakeAlerter{})
+
+	var wg sync.WaitGroup // counts goroutines that haven't finished
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for range 200 { // 200 times, like Python's for _ in range(200)
+			if _, err := s.Check(context.Background()); err != nil {
+				t.Error(err) // t.Fatal isn't allowed outside the test's goroutine
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 200 {
+			s.handleStatus(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/status", nil))
+		}
+	}()
+	wg.Wait()
+}
+
+func TestRunStopsAfterCancel(t *testing.T) {
+	log.SetOutput(io.Discard) // Run logs every check: keep the test output short
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	alerter := &fakeAlerter{}
+	s := unbackedService(alerter)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		s.Run(ctx, 10*time.Millisecond)
+		close(done)
+	}()
+
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not return after cancel")
+	}
+	// Safe to read now: Run has ended, so nothing writes to the fake any more.
+	if len(alerter.got) == 0 {
+		t.Error("Run never checked")
 	}
 }

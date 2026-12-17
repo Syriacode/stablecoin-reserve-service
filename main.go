@@ -8,8 +8,10 @@ import (
 	"errors"
 	"flag" // command-line options, like Python's argparse
 	"fmt"
+	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -20,9 +22,6 @@ import (
 	"github.com/Syriacode/stablecoin-reserve-service/chain"
 	"github.com/Syriacode/stablecoin-reserve-service/recon"
 )
-
-// checkTimeout stops a hanging node or webhook from hanging the program.
-const checkTimeout = 10 * time.Second
 
 func main() {
 	// Declare and check in one line: err exists only inside this if.
@@ -45,13 +44,15 @@ func run() error {
 	maxAge := flag.Duration("max-age", 24*time.Hour, "an older bank statement is STALE")
 	webhook := flag.String("webhook", "", "URL to POST alerts to (empty: write them to the log)")
 	once := flag.Bool("once", false, "check once and exit")
+	every := flag.Duration("every", 2*time.Second, "time between checks")
+	addr := flag.String("addr", "127.0.0.1:8090", "address of the status API")
 	flag.Parse()
 
 	if !common.IsHexAddress(*token) {
 		return fmt.Errorf("--token is required and must be a hex address, got %q", *token)
 	}
-	if !*once {
-		return errors.New("always-on mode isn't built yet (Step 4): use --once")
+	if *every <= 0 { // time.NewTicker would crash on this
+		return fmt.Errorf("--every must be more than 0, got %s", *every)
 	}
 
 	client, err := ethclient.Dial(*rpc)
@@ -75,6 +76,14 @@ func run() error {
 		now:      time.Now, // no parentheses: we store the function itself
 	}
 
+	if *once {
+		return checkOnce(service)
+	}
+	return serve(service, *every, *addr)
+}
+
+// checkOnce runs one check, and returns an error unless the status is OK.
+func checkOnce(service *Service) error {
 	// The context expires after 10 seconds (G19). cancel frees its timer.
 	ctx, cancel := context.WithTimeout(context.Background(), checkTimeout)
 	defer cancel()
@@ -87,5 +96,42 @@ func run() error {
 	if report.Status != recon.StatusOK {
 		return fmt.Errorf("status is %s, not OK", report.Status)
 	}
+	return nil
+}
+
+// serve runs the check loop and the status API together, until Ctrl+C.
+func serve(service *Service, every time.Duration, addr string) error {
+	// ctx is cancelled on Ctrl+C. Calling stop cancels it too.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+
+	mux := http.NewServeMux() // maps request paths to functions
+	mux.HandleFunc("GET /status", service.handleStatus)
+	server := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+
+	// "go" starts a function in the background and carries on (G21).
+	done := make(chan struct{}) // a channel used only as a signal (G22)
+	go func() {
+		service.Run(ctx, every)
+		close(done) // tells whoever waits on done that the loop has ended
+	}()
+	go func() {
+		<-ctx.Done() // wait for Ctrl+C
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := server.Shutdown(shutdownCtx); err != nil {
+			log.Printf("close status API: %v", err)
+		}
+	}()
+
+	log.Printf("status API on http://%s/status", addr)
+	// ListenAndServe waits here until the server is closed or can't start.
+	if err := server.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+		stop()
+		<-done
+		return fmt.Errorf("status API: %w", err)
+	}
+	<-done
+	log.Print("stopped")
 	return nil
 }
